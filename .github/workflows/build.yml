@@ -1,49 +1,9 @@
-name: build-so
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main, master ]
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Rapikan struktur file
-        run: |
-          mkdir -p jni
-          for f in main.cpp Android.mk Application.mk; do
-            if [ -f "$f" ] && [ ! -f "jni/$f" ]; then mv "$f" "jni/$f"; fi
-          done
-          if [ ! -f jni/main.cpp ] || [ ! -f jni/Android.mk ] || [ ! -f jni/Application.mk ]; then
-            echo "File source tidak lengkap. Isi repo saat ini:"
-            find . -path ./.git -prune -o -type f -print
-            exit 1
-          fi
-
-      - name: Pasang Android NDK
-        id: ndk
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r25c
-
-      - name: Ambil header AML dan stb_image_write
-        run: |
-          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml
-          H=$(find /tmp/aml -name amlmod.h | head -n 1)
-          test -n "$H" || { echo "amlmod.h tidak ditemukan"; exit 1; }
-          echo "amlmod.h ada di: $H"
-          rm -rf jni/mod
-          cp -r "$(dirname "$H")" jni/mod
-          curl -fL -o jni/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h
-
       - name: Build armeabi-v7a
-        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
-
-      - name: Simpan hasil
-        uses: actions/upload-artifact@v4
-        with:
-          name: libSAPhotoClean
-          path: libs/armeabi-v7a/libSAPhotoClean.so
+        run: |
+          cd jni
+          ${{ steps.ndk.outputs.ndk-path }}/ndk-build
+          cd ..
+          if [ -f "jni/libs/armeabi-v7a/libSAPhotoClean.so" ] && [ ! -f "libs/armeabi-v7a/libSAPhotoClean.so" ]; then
+            mkdir -p libs/armeabi-v7a
+            cp "jni/libs/armeabi-v7a/libSAPhotoClean.so" "libs/armeabi-v7a/libSAPhotoClean.so"
+          fi
