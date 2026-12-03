@@ -1,0 +1,36 @@
+name: build-so
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pasang Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r25c
+
+      - name: Ambil header AML dan stb_image_write
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml
+          H=$(find /tmp/aml -name amlmod.h | head -n 1)
+          test -n "$H" || { echo "amlmod.h tidak ditemukan"; exit 1; }
+          cp -r "$(dirname "$H")" jni/mod
+          curl -fL -o jni/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h
+
+      - name: Build armeabi-v7a
+        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build
+
+      - name: Simpan hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: libSAPhotoClean
+          path: libs/armeabi-v7a/libSAPhotoClean.so
+          
