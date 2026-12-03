@@ -20,7 +20,7 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "SAPhotoClean", __VA_ARGS__)
 
-MYMOD(com.sampmobilerp.saphotoclean, SAPhotoClean, 1.1.2, SAPhotoClean)
+MYMOD(com.sampmobilerp.saphotoclean, SAPhotoClean, 1.1.3, SAPhotoClean)
 
 // ---------------------------------------------------------------- pengaturan
 static const char* kGalleryDir = "/storage/emulated/0/GTASA/gallery";
@@ -33,6 +33,9 @@ static volatile bool    g_photoPending = false;
 static volatile int     g_lastW = 0;
 static volatile int     g_lastH = 0;
 static JavaVM*          g_vm = nullptr;
+
+typedef EGLBoolean (*eglSwapBuffers_t)(EGLDisplay, EGLSurface);
+static eglSwapBuffers_t g_origSwapBuffers = nullptr;
 
 struct PhotoJob { int w, h; unsigned char* rgba; };
 
@@ -234,10 +237,11 @@ static void CapturePhoto()
 }
 
 // ---------------------------------------------------------------- hook
-DECL_HOOK(EGLBoolean, eglSwapBuffers, EGLDisplay dpy, EGLSurface surf)
+DECL_HOOK(EGLBoolean, EglSwapBuffersHook, EGLDisplay dpy, EGLSurface surf)
 {
     UpdateSizeFromEGL(dpy, surf);
-    return eglSwapBuffers(dpy, surf);
+    if (g_origSwapBuffers) return g_origSwapBuffers(dpy, surf);
+    return EglSwapBuffersHook(dpy, surf);
 }
 
 DECL_HOOKv(TakePhotograph, void* a, void* b, void* c)
@@ -275,14 +279,4 @@ extern "C" void OnModLoad()
     if (!symSwap)
     {
         void* eglLib = dlopen("libEGL.so", RTLD_NOW);
-        if (eglLib) symSwap = dlsym(eglLib, "eglSwapBuffers");
-    }
-    if (symSwap)
-    {
-        HOOK(eglSwapBuffers, symSwap);
-    }
-
-    HOOK(TakePhotograph, (void*)symTake);
-    HOOK(Render2dStuff,  (void*)sym2d);
-    LOG("siap (1.1.2)");
-}
+        if (eglLib) symSwap = d
