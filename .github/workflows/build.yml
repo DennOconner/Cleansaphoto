@@ -40,7 +40,7 @@ jobs:
           curl -fL -o jni/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h
 
       - name: Build armeabi-v7a
-        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build
+        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
 
       - name: Simpan hasil
         uses: actions/upload-artifact@v4
