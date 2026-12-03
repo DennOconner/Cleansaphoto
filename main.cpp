@@ -1,11 +1,5 @@
 // SAPhotoClean - mod AML (ARM 32-bit) untuk SA-MP Android
 // Foto dari kamera in-game disimpan TANPA HUD, tombol, chat, textdraw, dan nametag.
-//
-// Cara kerja:
-//  1. Hook CWeapon::TakePhotograph -> tandai "ada foto yang diminta".
-//  2. Hook Render2dStuff           -> di frame berikutnya, SEBELUM lapisan 2D (HUD/chat/textdraw)
-//                                     digambar, ukuran layar & scene 3D dibaca dengan aman.
-//  3. Thread terpisah menyimpan JPG ke folder galeri + memberi tahu MediaScanner.
 
 #include <mod/amlmod.h>
 #include <android/log.h>
@@ -26,7 +20,7 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "SAPhotoClean", __VA_ARGS__)
 
-MYMOD(com.sampmobilerp.saphotoclean, SAPhotoClean, 1.1.1, SAPhotoClean)
+MYMOD(com.sampmobilerp.saphotoclean, SAPhotoClean, 1.1.2, SAPhotoClean)
 
 // ---------------------------------------------------------------- pengaturan
 static const char* kGalleryDir = "/storage/emulated/0/GTASA/gallery";
@@ -36,6 +30,8 @@ static const int   kJpgQuality = 95;
 static uintptr_t        pGTASA = 0;
 static void*            hGTASA = nullptr;
 static volatile bool    g_photoPending = false;
+static volatile int     g_lastW = 0;
+static volatile int     g_lastH = 0;
 static JavaVM*          g_vm = nullptr;
 
 struct PhotoJob { int w, h; unsigned char* rgba; };
@@ -64,7 +60,6 @@ static JavaVM* GetVM()
     return g_vm;
 }
 
-// Supaya foto langsung muncul di aplikasi Galeri.
 static void ScanFile(const char* path)
 {
     JavaVM* vm = GetVM();
@@ -136,7 +131,6 @@ static void* PhotoThread(void* arg)
 {
     PhotoJob* j = (PhotoJob*)arg;
 
-    // glReadPixels membaca dari kiri-BAWAH, jadi balik vertikal dulu.
     const size_t stride = (size_t)j->w * 4;
     unsigned char* tmp = (unsigned char*)malloc(stride);
     if (tmp)
@@ -150,7 +144,6 @@ static void* PhotoThread(void* arg)
         free(tmp);
     }
 
-    // nama file unik berdasarkan waktu (sampai milidetik)
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     struct tm tmv; localtime_r(&ts.tv_sec, &tmv);
     char fname[64];
@@ -162,7 +155,6 @@ static void* PhotoThread(void* arg)
     bool ok = WriteJpg(kGalleryDir, fname, j, path, sizeof(path));
     if (!ok)
     {
-        // cadangan: folder khusus aplikasi (selalu boleh ditulis)
         char pkg[128];
         char dir[400];
         if (GetPackageName(pkg, sizeof(pkg)))
@@ -181,23 +173,19 @@ static void* PhotoThread(void* arg)
 }
 
 // ---------------------------------------------------------------- ambil gambar
-static bool GetSurfaceSize(int* outW, int* outH)
+static void UpdateSizeFromEGL(EGLDisplay dpy, EGLSurface surf)
 {
-    EGLDisplay dpy = eglGetCurrentDisplay();
-    EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
-    if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return false;
-
+    if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return;
     EGLint w = 0, h = 0;
-    if (!eglQuerySurface(dpy, surf, EGL_WIDTH, &w) ||
-        !eglQuerySurface(dpy, surf, EGL_HEIGHT, &h))
+    if (eglQuerySurface(dpy, surf, EGL_WIDTH, &w) &&
+        eglQuerySurface(dpy, surf, EGL_HEIGHT, &h))
     {
-        return false;
+        if (w > 0 && h > 0 && w <= 8192 && h <= 8192)
+        {
+            g_lastW = (int)w;
+            g_lastH = (int)h;
+        }
     }
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
-
-    *outW = (int)w;
-    *outH = (int)h;
-    return true;
 }
 
 static void CapturePhoto()
@@ -208,23 +196,23 @@ static void CapturePhoto()
 
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192)
     {
-        int sw = 0, sh = 0;
-        if (!GetSurfaceSize(&sw, &sh))
+        UpdateSizeFromEGL(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW));
+        if (g_lastW <= 0 || g_lastH <= 0)
         {
-            LOG("viewport & EGL surface tidak valid: %dx%d", w, h);
+            LOG("ukuran layar belum tersedia (w=%d, h=%d)", g_lastW, g_lastH);
             return;
         }
         x = 0;
         y = 0;
-        w = sw;
-        h = sh;
+        w = g_lastW;
+        h = g_lastH;
         glViewport(x, y, w, h);
     }
 
     unsigned char* px = (unsigned char*)malloc((size_t)w * h * 4);
     if (!px) return;
 
-    while (glGetError() != GL_NO_ERROR) {} // buang error lama
+    while (glGetError() != GL_NO_ERROR) {}
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     GLenum err = glGetError();
     if (err != GL_NO_ERROR)
@@ -246,6 +234,12 @@ static void CapturePhoto()
 }
 
 // ---------------------------------------------------------------- hook
+DECL_HOOK(EGLBoolean, eglSwapBuffers, EGLDisplay dpy, EGLSurface surf)
+{
+    UpdateSizeFromEGL(dpy, surf);
+    return eglSwapBuffers(dpy, surf);
+}
+
 DECL_HOOKv(TakePhotograph, void* a, void* b, void* c)
 {
     TakePhotograph(a, b, c);
@@ -277,7 +271,18 @@ extern "C" void OnModLoad()
         return;
     }
 
+    void* symSwap = dlsym(RTLD_DEFAULT, "eglSwapBuffers");
+    if (!symSwap)
+    {
+        void* eglLib = dlopen("libEGL.so", RTLD_NOW);
+        if (eglLib) symSwap = dlsym(eglLib, "eglSwapBuffers");
+    }
+    if (symSwap)
+    {
+        HOOK(eglSwapBuffers, symSwap);
+    }
+
     HOOK(TakePhotograph, (void*)symTake);
     HOOK(Render2dStuff,  (void*)sym2d);
-    LOG("siap");
+    LOG("siap (1.1.2)");
 }
