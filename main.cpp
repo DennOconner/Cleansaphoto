@@ -279,4 +279,15 @@ extern "C" void OnModLoad()
     if (!symSwap)
     {
         void* eglLib = dlopen("libEGL.so", RTLD_NOW);
-        if (eglLib) symSwap = d
+        if (eglLib) symSwap = dlsym(eglLib, "eglSwapBuffers");
+    }
+    if (symSwap)
+    {
+        g_origSwapBuffers = (eglSwapBuffers_t)symSwap;
+        HOOK(EglSwapBuffersHook, symSwap);
+    }
+
+    HOOK(TakePhotograph, (void*)symTake);
+    HOOK(Render2dStuff,  (void*)sym2d);
+    LOG("siap (1.1.3)");
+}
