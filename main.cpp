@@ -233,15 +233,15 @@ extern "C" void OnModLoad()
     hGTASA = aml->GetLibHandle("libGTASA.so");
     if (!pGTASA || !hGTASA) { LOG("libGTASA.so tidak ditemukan"); return; }
 
-    void* symTake = aml->GetSym(hGTASA, "_ZN7CWeapon14TakePhotographEP7CEntityP7CVector");
-    void* sym2d   = aml->GetSym(hGTASA, "_Z13Render2dStuffv");
+    uintptr_t symTake = aml->GetSym(hGTASA, "_ZN7CWeapon14TakePhotographEP7CEntityP7CVector");
+    uintptr_t sym2d   = aml->GetSym(hGTASA, "_Z13Render2dStuffv");
     if (!symTake || !sym2d)
     {
-        LOG("simbol tidak ketemu (TakePhotograph=%p, Render2dStuff=%p), mod tidak aktif", symTake, sym2d);
+        LOG("simbol tidak ketemu (TakePhotograph=%p, Render2dStuff=%p), mod tidak aktif", (void*)symTake, (void*)sym2d);
         return;
     }
 
-    HOOK(TakePhotograph, symTake);
-    HOOK(Render2dStuff,  sym2d);
+    HOOK(TakePhotograph, (void*)symTake);
+    HOOK(Render2dStuff,  (void*)sym2d);
     LOG("siap");
 }
