@@ -15,9 +15,7 @@ jobs:
         run: |
           mkdir -p jni
           for f in main.cpp Android.mk Application.mk; do
-            if [ -f "$f" ] && [ ! -f "jni/$f" ]; then
-              mv "$f" "jni/$f"
-            fi
+            if [ -f "$f" ] && [ ! -f "jni/$f" ]; then mv "$f" "jni/$f"; fi
           done
           if [ ! -f jni/main.cpp ] || [ ! -f jni/Android.mk ] || [ ! -f jni/Application.mk ]; then
             echo "File source tidak lengkap. Isi repo saat ini:"
@@ -42,12 +40,7 @@ jobs:
           curl -fL -o jni/stb_image_write.h https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h
 
       - name: Build armeabi-v7a
-        run: |
-          ${{ steps.ndk.outputs.ndk-path }}/ndk-build \
-            NDK_PROJECT_PATH=. \
-            APP_BUILD_SCRIPT=jni/Android.mk \
-            NDK_APPLICATION_MK=jni/Application.mk \
-            NDK_LIBS_OUT=libs
+        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build
 
       - name: Simpan hasil
         uses: actions/upload-artifact@v4
