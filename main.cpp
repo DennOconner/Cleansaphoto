@@ -518,4 +518,34 @@ extern "C" void OnModLoad()
     if (sEnd) { HOOK(RwCameraEndUpdate, (void*)sEnd); g_endHookOK = true; }
     LOG("RwCameraEndUpdate=%p", (void*)sEnd);
 
-#define 
+    uintptr_t sym = 0;
+    sym = aml->GetSym(hGTASA, "_Z21RwIm2DRenderPrimitive15RwPrimitiveTypeP14RwOpenGLVertexi");
+    LOG("RwIm2DRenderPrimitive=%p", (void*)sym);
+    if (sym) HOOK(RwIm2DRenderPrimitive, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z28RwIm2DRenderIndexedPrimitive15RwPrimitiveTypeP14RwOpenGLVertexiPti");
+    LOG("RwIm2DRenderIndexedPrimitive=%p", (void*)sym);
+    if (sym) HOOK(RwIm2DRenderIndexedPrimitive, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z16RwIm2DRenderLineP14RwOpenGLVertexiii");
+    LOG("RwIm2DRenderLine=%p", (void*)sym);
+    if (sym) HOOK(RwIm2DRenderLine, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z20RwIm2DRenderTriangleP14RwOpenGLVertexiiii");
+    LOG("RwIm2DRenderTriangle=%p", (void*)sym);
+    if (sym) HOOK(RwIm2DRenderTriangle, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z14RwRasterRenderP8RwRasterii");
+    LOG("RwRasterRender=%p", (void*)sym);
+    if (sym) HOOK(RwRasterRender, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z18RwRasterRenderFastP8RwRasterii");
+    LOG("RwRasterRenderFast=%p", (void*)sym);
+    if (sym) HOOK(RwRasterRenderFast, (void*)sym);
+
+    sym = aml->GetSym(hGTASA, "_Z20RwRasterRenderScaledP8RwRasterP6RwRect");
+    LOG("RwRasterRenderScaled=%p", (void*)sym);
+    if (sym) HOOK(RwRasterRenderScaled, (void*)sym);
+    TryHookImGui();
+    LOG("siap");
+}
