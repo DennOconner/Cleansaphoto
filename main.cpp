@@ -1,4 +1,4 @@
-// SAPhotoClean v1.2 - mod AML (ARM 32-bit) untuk SA-MP Android
+// SAPhotoClean v1.3 - mod AML (ARM 32-bit) untuk SA-MP Android
 // Foto dari kamera in-game disimpan TANPA HUD, tombol, chat, textdraw, dan nametag.
 //
 // Cara kerja (tidak butuh offset libsamp.so):
@@ -11,6 +11,9 @@
 //
 // v1.2: pengambilan gambar dipindah ke thread render (di thread game tidak ada konteks GL,
 //       itu penyebab ukuran 0x0 di v1.1).
+// v1.3: area foto mengikuti viewport/surface yang sebenarnya (bukan ukuran layar, yang bisa
+//       lebih besar sehingga ada tepi hitam/sampah); chat/tombol/textdraw SA-MP disembunyikan
+//       dengan melewati panggilan gambar 2D selama jendela foto.
 
 #include <mod/amlmod.h>
 #include <android/log.h>
@@ -34,7 +37,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-MYMOD(net.example.saphotoclean, SAPhotoClean, 1.2.0, YourName)
+MYMOD(net.example.saphotoclean, SAPhotoClean, 1.3.0, YourName)
 
 static void LogF(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) LogF(__VA_ARGS__)
@@ -55,7 +58,16 @@ static bool          g_2dSeen = false;
 
 // sinkronisasi thread game <-> thread render
 static volatile int  g_frame = 0;             // naik setiap Render2dStuff (thread game)
+static volatile int  g_hideFrom = 0x7fffffff; // frame pertama jendela sembunyi
 static volatile int  g_hideUntil = -1;        // frame terakhir yang 2D-nya disembunyikan
+static volatile bool g_in2D = false;          // gerbang gambar 2D aktif (thread game)
+static volatile int  g_skipped = 0;           // jumlah panggilan gambar 2D yang dilewati
+static bool          g_endHookOK = false;     // RwCameraEndUpdate berhasil di-hook
+static bool          g_imguiHooked = false;
+static int           g_imguiTries = 0;
+
+static inline bool InHideWindow() { return g_frame >= g_hideFrom && g_frame <= g_hideUntil; }
+static inline bool Gate2D()       { return g_in2D && InHideWindow(); }
 static volatile int  g_captureFrame = -1;     // ambil gambar setelah thread game mencapai frame ini
 static volatile bool g_captureArmed = false;
 
@@ -100,7 +112,7 @@ static void InitLog()
     MkDirs(dir);
     snprintf(g_logPath, sizeof(g_logPath), "%s/SAPhotoClean.log", dir);
     FILE* f = fopen(g_logPath, "w");          // kosongkan log lama
-    if (f) { fprintf(f, "SAPhotoClean 1.2.0 | paket: %s\n", pkg); fclose(f); }
+    if (f) { fprintf(f, "SAPhotoClean 1.3.0 | paket: %s\n", pkg); fclose(f); }
     else g_logPath[0] = 0;
 }
 
@@ -263,30 +275,70 @@ static void* PhotoThread(void* arg)
 }
 
 // ---------------------------------------------------------------- ambil gambar
+// Ukuran surface EGL yang sebenarnya (bisa lebih kecil dari OS_ScreenGetWidth/Height
+// bila game memakai skala resolusi).
+static bool QuerySurfaceSize(int* w, int* h)
+{
+    typedef void* (*GetDisplay_t)();
+    typedef void* (*GetSurface_t)(int);
+    typedef unsigned (*Query_t)(void*, void*, int, int*);
+    static void* egl = dlopen("libEGL.so", RTLD_NOW);
+    if (!egl) return false;
+    GetDisplay_t gd = (GetDisplay_t)dlsym(egl, "eglGetCurrentDisplay");
+    GetSurface_t gs = (GetSurface_t)dlsym(egl, "eglGetCurrentSurface");
+    Query_t q = (Query_t)dlsym(egl, "eglQuerySurface");
+    if (!gd || !gs || !q) return false;
+    void* dpy = gd();
+    void* surf = gs(0x3059);                   // EGL_DRAW
+    if (!dpy || !surf) return false;
+    int sw = 0, sh = 0;
+    if (!q(dpy, surf, 0x3057, &sw) || !q(dpy, surf, 0x3056, &sh)) return false;   // EGL_WIDTH / EGL_HEIGHT
+    if (sw <= 0 || sh <= 0) return false;
+    *w = sw; *h = sh;
+    return true;
+}
+
 // Dipanggil dari thread render (OS_ScreenSwapBuffers), tepat sebelum frame ditampilkan.
 static void CaptureFrame()
 {
-    int w = g_GetW ? g_GetW() : 0;
-    int h = g_GetH ? g_GetH() : 0;
+    int osW = g_GetW ? g_GetW() : 0;
+    int osH = g_GetH ? g_GetH() : 0;
+    int sw = 0, sh = 0;
+    const bool haveSurf = QuerySurfaceSize(&sw, &sh);
 
     GLint vp[4] = { -1, -1, -1, -1 };
     GLint fbo = -1;
     glGetIntegerv(GL_VIEWPORT, vp);
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
-    LOG("capture: layar=%dx%d viewport=%d,%d %dx%d fbo=%d frame=%d hideUntil=%d",
-        w, h, vp[0], vp[1], vp[2], vp[3], fbo, (int)g_frame, (int)g_hideUntil);
+    LOG("capture: layar=%dx%d surface=%dx%d viewport=%d,%d %dx%d fbo=%d frame=%d hideUntil=%d dilewati=%d",
+        osW, osH, sw, sh, vp[0], vp[1], vp[2], vp[3], fbo, (int)g_frame, (int)g_hideUntil, (int)g_skipped);
 
     if (vp[2] == -1 && fbo == -1) { LOG("capture: thread ini tidak punya konteks GL"); g_msgState = 2; return; }
     if (g_frame > g_hideUntil) LOG("capture: peringatan, UI mungkin sudah tampil lagi (render tertinggal)");
 
-    if (w <= 0 || h <= 0) { w = vp[2]; h = vp[3]; }
+    // area baca = viewport yang sedang aktif, dipotong sesuai ukuran surface
+    int x = vp[0], y = vp[1], w = vp[2], h = vp[3];
+    if (w <= 0 || h <= 0)
+    {
+        x = 0; y = 0;
+        w = haveSurf ? sw : osW;
+        h = haveSurf ? sh : osH;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (haveSurf)
+    {
+        if (x + w > sw) w = sw - x;
+        if (y + h > sh) h = sh - y;
+    }
+    LOG("capture: area baca %d,%d %dx%d", x, y, w, h);
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { LOG("capture: ukuran tidak valid"); g_msgState = 2; return; }
 
     unsigned char* px = (unsigned char*)malloc((size_t)w * h * 4);
     if (!px) { g_msgState = 2; return; }
 
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}   // buang error lama
-    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) { LOG("capture: glReadPixels gagal (0x%x)", (unsigned)err); free(px); g_msgState = 2; return; }
 
@@ -313,6 +365,73 @@ static void ShowMessage(bool ok)
 }
 
 // ---------------------------------------------------------------- hook
+// Hook "gerbang 2D": selama jendela foto, semua panggilan gambar 2D dilewati. Ini mencakup
+// HUD GTA, chat, tombol client, textdraw, nametag, apa pun yang digambar lewat RenderWare 2D.
+DECL_HOOK(int, RwIm2DRenderPrimitive, int a, void* b, int c)
+{
+    if (Gate2D()) { ++g_skipped; return 1; }
+    return RwIm2DRenderPrimitive(a, b, c);
+}
+DECL_HOOK(int, RwIm2DRenderIndexedPrimitive, int a, void* b, int c, void* d, int e)
+{
+    if (Gate2D()) { ++g_skipped; return 1; }
+    return RwIm2DRenderIndexedPrimitive(a, b, c, d, e);
+}
+DECL_HOOK(int, RwIm2DRenderLine, void* a, int b, int c, int d)
+{
+    if (Gate2D()) { ++g_skipped; return 1; }
+    return RwIm2DRenderLine(a, b, c, d);
+}
+DECL_HOOK(int, RwIm2DRenderTriangle, void* a, int b, int c, int d, int e)
+{
+    if (Gate2D()) { ++g_skipped; return 1; }
+    return RwIm2DRenderTriangle(a, b, c, d, e);
+}
+DECL_HOOK(void*, RwRasterRender, void* r, int x, int y)
+{
+    if (Gate2D()) { ++g_skipped; return r; }
+    return RwRasterRender(r, x, y);
+}
+DECL_HOOK(void*, RwRasterRenderFast, void* r, int x, int y)
+{
+    if (Gate2D()) { ++g_skipped; return r; }
+    return RwRasterRenderFast(r, x, y);
+}
+DECL_HOOK(void*, RwRasterRenderScaled, void* r, void* rect)
+{
+    if (Gate2D()) { ++g_skipped; return r; }
+    return RwRasterRenderScaled(r, rect);
+}
+// Backend ImGui (chat/tombol client SA-MP). Hanya dipanggil untuk UI, jadi cukup pakai jendela foto.
+DECL_HOOKv(ImGuiRenderDrawData, void* dd)
+{
+    if (InHideWindow()) { ++g_skipped; return; }
+    ImGuiRenderDrawData(dd);
+}
+// Akhir frame di thread game: gerbang ditutup supaya filter warna frame berikutnya tidak ikut hilang.
+DECL_HOOK(void*, RwCameraEndUpdate, void* cam)
+{
+    g_in2D = false;
+    return RwCameraEndUpdate(cam);
+}
+
+static void TryHookImGui()
+{
+    if (g_imguiHooked || g_imguiTries >= 5) return;
+    ++g_imguiTries;
+    const char* sym = "_Z35ImGui_ImplRenderWare_RenderDrawDataP10ImDrawData";
+    uintptr_t p = aml->GetSym(hGTASA, sym);
+    const char* from = "libGTASA";
+    if (!p)
+    {
+        void* hs = aml->GetLibHandle("libsamp.so");
+        if (hs) { p = aml->GetSym(hs, sym); from = "libsamp"; }
+    }
+    if (!p) { p = (uintptr_t)dlsym(RTLD_DEFAULT, sym); from = "global"; }
+    LOG("backend ImGui (%s): %p", from, (void*)p);
+    if (p) { HOOK(ImGuiRenderDrawData, (void*)p); g_imguiHooked = true; }
+}
+
 // Argumen dibuat 3 buah: kalau ternyata fungsi aslinya static (2 argumen) maupun
 // member (this + 2 argumen), semuanya diteruskan apa adanya dan tetap aman.
 DECL_HOOKv(TakePhotograph, void* a, void* b, void* c)
@@ -320,10 +439,11 @@ DECL_HOOKv(TakePhotograph, void* a, void* b, void* c)
     TakePhotograph(a, b, c);
     ++g_takeCount;
     LOG("TakePhotograph dipanggil (ke-%d)", g_takeCount);
+    TryHookImGui();                         // libsamp pasti sudah termuat saat sampai sini
     if (!g_captureArmed && g_frame > g_hideUntil) g_photoPending = true;
 }
 
-// Thread game. Selama jendela foto, seluruh lapisan 2D dilewati.
+// Thread game. Selama jendela foto, lapisan 2D asli dilewati dan gerbang 2D dibuka.
 DECL_HOOKv(Render2dStuff)
 {
     ++g_frame;
@@ -335,13 +455,21 @@ DECL_HOOKv(Render2dStuff)
     if (g_photoPending)
     {
         g_photoPending = false;
+        g_hideFrom = g_frame;
         g_hideUntil = g_frame + 4;          // sembunyikan 5 frame (cadangan kalau render tertinggal)
         g_captureFrame = g_frame + 2;
         g_captureArmed = true;
-        LOG("foto diminta: 2D disembunyikan frame %d..%d", (int)g_frame, (int)g_hideUntil);
+        g_skipped = 0;
+        LOG("foto diminta: 2D disembunyikan frame %d..%d (RwCameraEndUpdate hook=%d)",
+            (int)g_frame, (int)g_hideUntil, (int)g_endHookOK);
     }
 
-    if (g_frame <= g_hideUntil) return;     // lewati HUD/widget/chat/textdraw
+    if (InHideWindow())
+    {
+        g_in2D = g_endHookOK;               // tetap menyala sampai akhir frame (UI SA-MP digambar setelah ini)
+        return;                             // lewati HUD/widget GTA
+    }
+    g_in2D = false;
     Render2dStuff();
 }
 
@@ -384,5 +512,10 @@ extern "C" void OnModLoad()
     HOOK(TakePhotograph, (void*)symTake);
     HOOK(Render2dStuff,  (void*)sym2d);
     HOOK(OS_ScreenSwapBuffers, (void*)symSwap);
-    LOG("siap");
-}
+
+    // hook opsional untuk menyembunyikan UI SA-MP; yang tidak ketemu dilewati
+    uintptr_t sEnd = aml->GetSym(hGTASA, "_Z17RwCameraEndUpdateP8RwCamera");
+    if (sEnd) { HOOK(RwCameraEndUpdate, (void*)sEnd); g_endHookOK = true; }
+    LOG("RwCameraEndUpdate=%p", (void*)sEnd);
+
+#define 
