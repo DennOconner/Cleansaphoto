@@ -1,4 +1,4 @@
-// SAPhotoClean v1.3 - mod AML (ARM 32-bit) untuk SA-MP Android
+// SAPhotoClean v1.4 - mod AML (ARM64) untuk SA-MP Android
 // Foto dari kamera in-game disimpan TANPA HUD, tombol, chat, textdraw, dan nametag.
 //
 // Cara kerja (tidak butuh offset libsamp.so):
@@ -14,6 +14,9 @@
 // v1.3: area foto mengikuti viewport/surface yang sebenarnya (bukan ukuran layar, yang bisa
 //       lebih besar sehingga ada tepi hitam/sampah); chat/tombol/textdraw SA-MP disembunyikan
 //       dengan melewati panggilan gambar 2D selama jendela foto.
+
+// v1.4: 64-bit; gambar dibaca di eglSwapBuffers dari framebuffer layar (FBO 0) seukuran
+//       surface, sehingga timecyc dan efek mod grafis ikut terekam.
 
 #include <mod/amlmod.h>
 #include <android/log.h>
@@ -37,7 +40,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-MYMOD(net.example.saphotoclean, SAPhotoClean, 1.3.0, YourName)
+MYMOD(net.example.saphotoclean, SAPhotoClean, 1.4.0, YourName)
 
 static void LogF(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) LogF(__VA_ARGS__)
@@ -55,6 +58,9 @@ static char          g_logPath[512] = { 0 };
 static pthread_mutex_t g_logMtx = PTHREAD_MUTEX_INITIALIZER;
 static int           g_takeCount = 0;
 static bool          g_2dSeen = false;
+static volatile bool g_eglSeen = false;       // hook eglSwapBuffers terbukti jalan
+static volatile bool g_haveRenderThread = false;
+static pthread_t     g_renderThread;
 
 // sinkronisasi thread game <-> thread render
 static volatile int  g_frame = 0;             // naik setiap Render2dStuff (thread game)
@@ -112,7 +118,7 @@ static void InitLog()
     MkDirs(dir);
     snprintf(g_logPath, sizeof(g_logPath), "%s/SAPhotoClean.log", dir);
     FILE* f = fopen(g_logPath, "w");          // kosongkan log lama
-    if (f) { fprintf(f, "SAPhotoClean 1.3.0 | paket: %s\n", pkg); fclose(f); }
+    if (f) { fprintf(f, "SAPhotoClean 1.4.0 | paket: %s\n", pkg); fclose(f); }
     else g_logPath[0] = 0;
 }
 
@@ -316,21 +322,11 @@ static void CaptureFrame()
     if (vp[2] == -1 && fbo == -1) { LOG("capture: thread ini tidak punya konteks GL"); g_msgState = 2; return; }
     if (g_frame > g_hideUntil) LOG("capture: peringatan, UI mungkin sudah tampil lagi (render tertinggal)");
 
-    // area baca = viewport yang sedang aktif, dipotong sesuai ukuran surface
-    int x = vp[0], y = vp[1], w = vp[2], h = vp[3];
-    if (w <= 0 || h <= 0)
-    {
-        x = 0; y = 0;
-        w = haveSurf ? sw : osW;
-        h = haveSurf ? sh : osH;
-    }
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (haveSurf)
-    {
-        if (x + w > sw) w = sw - x;
-        if (y + h > sh) h = sh - y;
-    }
+    // area baca = seluruh layar (FBO 0), sama dengan yang tampil di screenshot.
+    // Viewport tidak dipakai karena efek grafis bisa meninggalkannya dalam ukuran kecil.
+    int x = 0, y = 0;
+    int w = haveSurf ? sw : osW;
+    int h = haveSurf ? sh : osH;
     LOG("capture: area baca %d,%d %dx%d", x, y, w, h);
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { LOG("capture: ukuran tidak valid"); g_msgState = 2; return; }
 
@@ -338,8 +334,10 @@ static void CaptureFrame()
     if (!px) { g_msgState = 2; return; }
 
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}   // buang error lama
+    if (fbo != 0) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
     GLenum err = glGetError();
+    if (fbo > 0) glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fbo);
     if (err != GL_NO_ERROR) { LOG("capture: glReadPixels gagal (0x%x)", (unsigned)err); free(px); g_msgState = 2; return; }
 
     PhotoJob* j = (PhotoJob*)malloc(sizeof(PhotoJob));
@@ -473,16 +471,35 @@ DECL_HOOKv(Render2dStuff)
     Render2dStuff();
 }
 
-// Thread render (pemilik konteks GL). Gambar dibaca sebelum frame ditukar ke layar.
-// Tipe kembalian dibuat int agar aman bila fungsi aslinya mengembalikan nilai.
-DECL_HOOK(int, OS_ScreenSwapBuffers)
+// Thread render (pemilik konteks GL).
+static void CaptureIfReady()
 {
     if (g_captureArmed && g_frame >= g_captureFrame)
     {
         g_captureArmed = false;
         CaptureFrame();
     }
+}
+
+// Cadangan bila eglSwapBuffers tidak bisa di-hook; sekaligus mencatat thread render game.
+DECL_HOOK(int, OS_ScreenSwapBuffers)
+{
+    g_renderThread = pthread_self();
+    g_haveRenderThread = true;
+    if (!g_eglSeen) CaptureIfReady();
     return OS_ScreenSwapBuffers();
+}
+
+// Titik terakhir sebelum gambar tampil: semua efek grafis sudah diterapkan.
+// Swap dari thread lain (UI Android) diabaikan.
+DECL_HOOK(unsigned int, eglSwapBuffers, void* dpy, void* surf)
+{
+    if (g_haveRenderThread && pthread_equal(pthread_self(), g_renderThread))
+    {
+        g_eglSeen = true;
+        CaptureIfReady();
+    }
+    return eglSwapBuffers(dpy, surf);
 }
 
 // ---------------------------------------------------------------- entry
@@ -502,50 +519,4 @@ extern "C" void OnModLoad()
     uintptr_t symH    = aml->GetSym(hGTASA, "_Z18OS_ScreenGetHeightv");
     uintptr_t symMsg  = aml->GetSym(hGTASA, "_ZN4CHud10SetMessageEPt");
     LOG("simbol: TakePhotograph=%p Render2dStuff=%p SwapBuffers=%p GetWidth=%p GetHeight=%p SetMessage=%p",
-        (void*)symTake, (void*)sym2d, (void*)symSwap, (void*)symW, (void*)symH, (void*)symMsg);
-    if (!symTake || !sym2d || !symSwap) { LOG("simbol utama tidak ketemu, mod tidak aktif"); return; }
-
-    g_GetW = (OSGetSize_t)symW;              // opsional: kalau null dipakai ukuran viewport
-    g_GetH = (OSGetSize_t)symH;
-    g_SetMessage = (SetMessage_t)symMsg;     // opsional: kalau null, pesan di layar dilewati
-
-    HOOK(TakePhotograph, (void*)symTake);
-    HOOK(Render2dStuff,  (void*)sym2d);
-    HOOK(OS_ScreenSwapBuffers, (void*)symSwap);
-
-    // hook opsional untuk menyembunyikan UI SA-MP; yang tidak ketemu dilewati
-    uintptr_t sEnd = aml->GetSym(hGTASA, "_Z17RwCameraEndUpdateP8RwCamera");
-    if (sEnd) { HOOK(RwCameraEndUpdate, (void*)sEnd); g_endHookOK = true; }
-    LOG("RwCameraEndUpdate=%p", (void*)sEnd);
-
-    uintptr_t sym = 0;
-    sym = aml->GetSym(hGTASA, "_Z21RwIm2DRenderPrimitive15RwPrimitiveTypeP14RwOpenGLVertexi");
-    LOG("RwIm2DRenderPrimitive=%p", (void*)sym);
-    if (sym) HOOK(RwIm2DRenderPrimitive, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z28RwIm2DRenderIndexedPrimitive15RwPrimitiveTypeP14RwOpenGLVertexiPti");
-    LOG("RwIm2DRenderIndexedPrimitive=%p", (void*)sym);
-    if (sym) HOOK(RwIm2DRenderIndexedPrimitive, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z16RwIm2DRenderLineP14RwOpenGLVertexiii");
-    LOG("RwIm2DRenderLine=%p", (void*)sym);
-    if (sym) HOOK(RwIm2DRenderLine, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z20RwIm2DRenderTriangleP14RwOpenGLVertexiiii");
-    LOG("RwIm2DRenderTriangle=%p", (void*)sym);
-    if (sym) HOOK(RwIm2DRenderTriangle, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z14RwRasterRenderP8RwRasterii");
-    LOG("RwRasterRender=%p", (void*)sym);
-    if (sym) HOOK(RwRasterRender, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z18RwRasterRenderFastP8RwRasterii");
-    LOG("RwRasterRenderFast=%p", (void*)sym);
-    if (sym) HOOK(RwRasterRenderFast, (void*)sym);
-
-    sym = aml->GetSym(hGTASA, "_Z20RwRasterRenderScaledP8RwRasterP6RwRect");
-    LOG("RwRasterRenderScaled=%p", (void*)sym);
-    if (sym) HOOK(RwRasterRenderScaled, (void*)sym);
-    TryHookImGui();
-    LOG("siap");
-}
+        (void*)symTake, (void*)sym2d, (void*)symSwap, (voi
