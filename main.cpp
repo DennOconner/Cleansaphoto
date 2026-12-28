@@ -40,7 +40,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-MYMOD(net.example.saphotoclean, SAPhotoClean, 1.4.0, YourName)
+MYMOD(net.example.saphotoclean, SAPhotoClean, 1.5.0, YourName)
 
 static void LogF(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) LogF(__VA_ARGS__)
@@ -76,6 +76,7 @@ static inline bool InHideWindow() { return g_frame >= g_hideFrom && g_frame <= g
 static inline bool Gate2D()       { return g_in2D && InHideWindow(); }
 static volatile int  g_captureFrame = -1;     // ambil gambar setelah thread game mencapai frame ini
 static volatile bool g_captureArmed = false;
+static volatile bool* g_snapShotActive = nullptr;   // flag flash kamera GTA (opsional)
 
 typedef int (*OSGetSize_t)();
 static OSGetSize_t   g_GetW = nullptr;
@@ -118,7 +119,7 @@ static void InitLog()
     MkDirs(dir);
     snprintf(g_logPath, sizeof(g_logPath), "%s/SAPhotoClean.log", dir);
     FILE* f = fopen(g_logPath, "w");          // kosongkan log lama
-    if (f) { fprintf(f, "SAPhotoClean 1.4.0 | paket: %s\n", pkg); fclose(f); }
+    if (f) { fprintf(f, "SAPhotoClean 1.5.0 | paket: %s\n", pkg); fclose(f); }
     else g_logPath[0] = 0;
 }
 
@@ -213,6 +214,77 @@ static bool ScanFile(const char* path)
     return called;
 }
 
+// ---------------------------------------------------------------- ukuran penuh
+// Sisi pendek layar HP (piksel). 0 kalau gagal dibaca.
+static int ScreenShortSide()
+{
+    JavaVM* vm = GetVM();
+    if (!vm) return 0;
+    JNIEnv* env = nullptr; bool attached = false;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK)
+    {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return 0;
+        attached = true;
+    }
+    int result = 0;
+    jclass res = env->FindClass("android/content/res/Resources");
+    if (res && !env->ExceptionCheck())
+    {
+        jmethodID sys = env->GetStaticMethodID(res, "getSystem", "()Landroid/content/res/Resources;");
+        jmethodID get = env->GetMethodID(res, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+        jobject r = (sys && get) ? env->CallStaticObjectMethod(res, sys) : nullptr;
+        jobject dm = r ? env->CallObjectMethod(r, get) : nullptr;
+        if (dm && !env->ExceptionCheck())
+        {
+            jclass c = env->GetObjectClass(dm);
+            jfieldID fw = env->GetFieldID(c, "widthPixels", "I");
+            jfieldID fh = env->GetFieldID(c, "heightPixels", "I");
+            if (fw && fh)
+            {
+                int w = env->GetIntField(dm, fw), h = env->GetIntField(dm, fh);
+                result = w < h ? w : h;
+            }
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) vm->DetachCurrentThread();
+    return result;
+}
+
+// Perbesar (bilinear) bila surface game lebih kecil dari layar, mis. resolusi 20%.
+static void UpscaleToScreen(PhotoJob* j)
+{
+    const int target = ScreenShortSide();
+    LOG("ukuran surface %dx%d, sisi pendek layar %d", j->w, j->h, target);
+    if (j->h < 2 || j->w < 2 || target <= j->h || target > 4320) return;
+    const int nh = target;
+    const int nw = (int)((long long)j->w * nh / j->h);
+    if (nw > 8192) return;
+    unsigned char* out = (unsigned char*)malloc((size_t)nw * nh * 4);
+    if (!out) return;
+    for (int y = 0; y < nh; ++y)
+    {
+        float fy = (float)y * (j->h - 1) / (nh - 1);
+        int y0 = (int)fy, y1 = y0 + 1 < j->h ? y0 + 1 : y0;
+        float ty = fy - y0;
+        for (int x = 0; x < nw; ++x)
+        {
+            float fx = (float)x * (j->w - 1) / (nw - 1);
+            int x0 = (int)fx, x1 = x0 + 1 < j->w ? x0 + 1 : x0;
+            float tx = fx - x0;
+            for (int c = 0; c < 4; ++c)
+            {
+                float a = j->rgba[((size_t)y0 * j->w + x0) * 4 + c] * (1 - tx) + j->rgba[((size_t)y0 * j->w + x1) * 4 + c] * tx;
+                float b = j->rgba[((size_t)y1 * j->w + x0) * 4 + c] * (1 - tx) + j->rgba[((size_t)y1 * j->w + x1) * 4 + c] * tx;
+                out[((size_t)y * nw + x) * 4 + c] = (unsigned char)(a * (1 - ty) + b * ty + 0.5f);
+            }
+        }
+    }
+    free(j->rgba);
+    j->rgba = out; j->w = nw; j->h = nh;
+    LOG("diperbesar menjadi %dx%d", nw, nh);
+}
+
 // ---------------------------------------------------------------- simpan foto
 static void* PhotoThread(void* arg)
 {
@@ -231,6 +303,8 @@ static void* PhotoThread(void* arg)
         }
         free(tmp);
     }
+
+    UpscaleToScreen(j);
 
     // nama file unik berdasarkan waktu (sampai milidetik)
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -454,8 +528,8 @@ DECL_HOOKv(Render2dStuff)
     {
         g_photoPending = false;
         g_hideFrom = g_frame;
-        g_hideUntil = g_frame + 4;          // sembunyikan 5 frame (cadangan kalau render tertinggal)
-        g_captureFrame = g_frame + 2;
+        g_hideUntil = g_frame + 29;         // 2D tetap tersembunyi sampai foto diambil
+        g_captureFrame = g_frame + 25;      // tunggu flash putih (sekitar 20 frame) habis
         g_captureArmed = true;
         g_skipped = 0;
         LOG("foto diminta: 2D disembunyikan frame %d..%d (RwCameraEndUpdate hook=%d)",
@@ -464,6 +538,7 @@ DECL_HOOKv(Render2dStuff)
 
     if (InHideWindow())
     {
+        if (g_snapShotActive) *g_snapShotActive = false;   // matikan flash
         g_in2D = g_endHookOK;               // tetap menyala sampai akhir frame (UI SA-MP digambar setelah ini)
         return;                             // lewati HUD/widget GTA
     }
@@ -539,6 +614,9 @@ extern "C" void OnModLoad()
     uintptr_t sEnd = aml->GetSym(hGTASA, "_Z17RwCameraEndUpdateP8RwCamera");
     if (sEnd) { HOOK(RwCameraEndUpdate, (void*)sEnd); g_endHookOK = true; }
     LOG("RwCameraEndUpdate=%p", (void*)sEnd);
+
+    g_snapShotActive = (volatile bool*)aml->GetSym(hGTASA, "_ZN10CSpecialFX15bSnapShotActiveE");
+    LOG("flag flash=%p", (void*)g_snapShotActive);
 
     uintptr_t sym = 0;
     sym = aml->GetSym(hGTASA, "_Z21RwIm2DRenderPrimitive15RwPrimitiveTypeP14RwOpenGLVertexi");
