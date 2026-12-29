@@ -118,7 +118,11 @@ static void InitLog()
     snprintf(dir, sizeof(dir), "/storage/emulated/0/Android/data/%s/files", pkg);
     MkDirs(dir);
     snprintf(g_logPath, sizeof(g_logPath), "%s/SAPhotoClean.log", dir);
-    FILE* f = fopen(g_logPath, "w");          // kosongkan log lama
+    // utamakan folder Download agar mudah dibuka; kalau ditolak, pakai folder aplikasi
+    const char* dl = "/storage/emulated/0/Download/SAPhotoClean.log";
+    FILE* f = fopen(dl, "w");
+    if (f) snprintf(g_logPath, sizeof(g_logPath), "%s", dl);
+    else f = fopen(g_logPath, "w");           // kosongkan log lama
     if (f) { fprintf(f, "SAPhotoClean 1.5.0 | paket: %s\n", pkg); fclose(f); }
     else g_logPath[0] = 0;
 }
@@ -506,13 +510,26 @@ static void TryHookImGui()
 
 // Argumen dibuat 3 buah: kalau ternyata fungsi aslinya static (2 argumen) maupun
 // member (this + 2 argumen), semuanya diteruskan apa adanya dan tetap aman.
-DECL_HOOKv(TakePhotograph, void* a, void* b, void* c)
+// Player lain juga memicu fungsi ini; hanya foto milik player lokal yang disimpan.
+typedef void* (*FindPlayerPed_t)(int);
+static FindPlayerPed_t g_FindPlayerPed = nullptr;
+
+DECL_HOOK(uintptr_t, TakePhotograph, void* a, void* b, void* c)
 {
-    TakePhotograph(a, b, c);
+    const uintptr_t result = TakePhotograph(a, b, c);
+    // index 0 = player lokal (SA-MP memberi player lain index 1 ke atas)
+    void* me = g_FindPlayerPed ? g_FindPlayerPed(0) : nullptr;
+    // pemilik ada di a (fungsi static) atau b (fungsi member)
+    if (!me || (a != me && b != me))
+    {
+        LOG("foto diabaikan (bukan milikku): a=%p b=%p aku=%p", a, b, me);
+        return result;
+    }
     ++g_takeCount;
     LOG("TakePhotograph dipanggil (ke-%d)", g_takeCount);
     TryHookImGui();                         // libsamp pasti sudah termuat saat sampai sini
     if (!g_captureArmed && g_frame > g_hideUntil) g_photoPending = true;
+    return result;
 }
 
 // Thread game. Selama jendela foto, lapisan 2D asli dilewati dan gerbang 2D dibuka.
@@ -601,6 +618,9 @@ extern "C" void OnModLoad()
     g_GetH = (OSGetSize_t)symH;
     g_SetMessage = (SetMessage_t)symMsg;     // opsional: kalau null, pesan di layar dilewati
 
+    g_FindPlayerPed = (FindPlayerPed_t)aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
+    LOG("FindPlayerPed=%p", (void*)g_FindPlayerPed);
+    if (!g_FindPlayerPed) { LOG("FindPlayerPed tidak ketemu, mod tidak aktif"); return; }
     HOOK(TakePhotograph, (void*)symTake);
     HOOK(Render2dStuff,  (void*)sym2d);
     HOOK(OS_ScreenSwapBuffers, (void*)symSwap);
